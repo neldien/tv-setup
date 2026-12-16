@@ -143,6 +143,14 @@ scripts/tv.sh shot home       # screenshot in ./shots/home.png
 
 Never use it to press "Allow" on a security prompt. A person at the TV must do that.
 
+## 10. Optional: the next prayer time on the home screen
+
+`patches/plume-1.8-prayer.patch` adds the next prayer and its time after the
+weather, for example "Maghrib 4:52 pm". The TV computes the times itself with
+the ISNA method. You build Plume with the patch and your own signing key.
+`docs/prayer-time.md` has the steps and the cost: Plume's own updater can then
+only tell you about a new version, not install it.
+
 ## Files
 
 | File | Purpose |
@@ -153,4 +161,6 @@ Never use it to press "Allow" on a security prompt. A person at the TV must do t
 | `scripts/quiet-wallpaper.sh` | Makes a blurred, darker wallpaper and sends it to the TV |
 | `scripts/compare-apk.py` | Compares two app files entry by entry |
 | `docs/verify-plume.md` | How to build Plume from source and compare it |
+| `docs/prayer-time.md` | How to build Plume with the next prayer time |
+| `patches/plume-1.8-prayer.patch` | The change to Plume 1.8 for the prayer time |
 | `home-assistant/tv-weekly-restart.yaml` | The weekly restart automation |

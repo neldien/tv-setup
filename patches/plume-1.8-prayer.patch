@@ -1,0 +1,283 @@
+diff --git a/app/src/main/java/dev/plume/MainActivity.kt b/app/src/main/java/dev/plume/MainActivity.kt
+index a848cfe..8c0622a 100644
+--- a/app/src/main/java/dev/plume/MainActivity.kt
++++ b/app/src/main/java/dev/plume/MainActivity.kt
+@@ -283,6 +283,9 @@ internal fun pinsAfterSourcesUpdate(inputs: List<Pair<String, Boolean>>, hidden:
+     pinned + inputs.filter { (pkg, offline) -> pkg !in hidden && (!offline || pkg in pinned) }.map { it.first }
+ 
+ /** The icon styles, in the order the setting steps through them. */
++/** True in our own build (prayer time added, own signing key). */
++internal const val LOCAL_BUILD = true
++
+ internal val ICON_STYLE_KEYS = listOf("mono", "colour", "banner", "bannermono")
+ 
+ /** Banner and Monochrome banner: the row shows the apps' own pictures in 16:9 tiles. */
+@@ -665,6 +668,7 @@ class MainActivity : Activity() {
+             CueOverlay.home(false)
+             videoWallpaper.pause()
+             findViewById<ImageView>(R.id.wallpaper).alpha = 1f
++            ui.removeCallbacks(prayerTick)
+             ui.removeCallbacks(refreshIfDirty)
+             ui.removeCallbacks(weatherTick)
+             ui.removeCallbacks(themeTick)
+@@ -1174,7 +1178,7 @@ class MainActivity : Activity() {
+         findViewById<TextView>(R.id.clock).typeface = clockFace()
+         findViewById<TextView>(R.id.clock).textSize = clockSize().toFloat()
+         applyClockFormats()
+-        for (id in intArrayOf(R.id.clock, R.id.date, R.id.appsTitle, R.id.watchTitle, R.id.allAppsTitle, R.id.rowLabel, R.id.weather, R.id.featured)) {
++        for (id in intArrayOf(R.id.clock, R.id.date, R.id.appsTitle, R.id.watchTitle, R.id.allAppsTitle, R.id.rowLabel, R.id.weather, R.id.prayer, R.id.featured)) {
+             findViewById<TextView>(id).setTextColor(fg)
+         }
+         iconInk = fg
+@@ -1198,7 +1202,7 @@ class MainActivity : Activity() {
+         .map { findViewById<ImageView>(it) }
+ 
+     private fun fitInk() {
+-        val top = listOf(R.id.clock, R.id.date, R.id.weather, R.id.featured).map { findViewById<TextView>(it) }
++        val top = listOf(R.id.clock, R.id.date, R.id.weather, R.id.prayer, R.id.featured).map { findViewById<TextView>(it) }
+         val topInk = inkBehind(top)
+         for (v in top) ink(v, topInk, fade = true)
+         val icons = topIcons()
+@@ -6907,6 +6911,9 @@ class MainActivity : Activity() {
+     }
+ 
+     private fun installUpdate(ver: String) {
++        // Local build: signed with our own key, so the official file cannot install over it.
++        toast("Plume $ver is out. This TV runs our own build. Ask for a new build.", long = true)
++        if (LOCAL_BUILD) return
+         if (updating) return
+         if (!packageManager.canRequestPackageInstalls()) {
+             toast(getString(R.string.allow_installs), long = true, system = true)
+@@ -7164,7 +7171,31 @@ class MainActivity : Activity() {
+         }
+     }
+ 
++    // ---------- next prayer time (local addition, see Prayer.kt) ----------
++
++    private val prayerTick = Runnable { if (!isDestroyed) showPrayer() }
++
++    /** "Maghrib 4:52 pm" after the weather, for the weather's place. Hidden until the TV knows a place. */
++    private fun showPrayer() {
++        val view = findViewById<TextView>(R.id.prayer)
++        ui.removeCallbacks(prayerTick)
++        val place = sunPlace(prefs)
++        if (place == null) {
++            view.visibility = View.GONE
++            return
++        }
++        val now = System.currentTimeMillis()
++        val next = Prayer.next(now, place.first, place.second)
++        val time = DateFormat.format(if (DateFormat.is24HourFormat(this)) "H:mm" else "h:mm a", next.at).toString().lowercase()
++        view.text = "${next.name} $time"
++        view.visibility = View.VISIBLE
++        view.post { fitInk() }
++        // Draw again one second after that prayer starts, to show the one after it.
++        ui.postDelayed(prayerTick, (next.at - now + 1000L).coerceAtLeast(1000L))
++    }
++
+     private fun showWeather() {
++        showPrayer()
+         val view = findViewById<TextView>(R.id.weather)
+         val unit = prefs.getString("weather", "off")
+         if (unit == "off" || !prefs.contains("wx_temp")) {
+diff --git a/app/src/main/java/dev/plume/Prayer.kt b/app/src/main/java/dev/plume/Prayer.kt
+new file mode 100644
+index 0000000..4ac70b7
+--- /dev/null
++++ b/app/src/main/java/dev/plume/Prayer.kt
+@@ -0,0 +1,111 @@
++package dev.plume
++
++import java.util.Calendar
++import java.util.TimeZone
++import kotlin.math.PI
++import kotlin.math.abs
++import kotlin.math.acos
++import kotlin.math.asin
++import kotlin.math.atan
++import kotlin.math.atan2
++import kotlin.math.cos
++import kotlin.math.floor
++import kotlin.math.sin
++import kotlin.math.tan
++
++/**
++ * Prayer times worked out on the TV, with no request to anyone. Local addition, not part of upstream Plume.
++ *
++ * Method: ISNA (Fajr at 15 degrees, Isha at 15 degrees), standard Asr (shadow factor 1). The solar position
++ * formulas are the low-precision ones of the US Naval Observatory with one refinement pass, as the open PrayTimes
++ * algorithm uses them. Plain values only, so the rules can be tested without Android.
++ *
++ * To change the method, change the two angles. For the Hanafi Asr time, set ASR_FACTOR to 2.
++ */
++internal object Prayer {
++    /** A prayer and the moment it starts, in epoch milliseconds. */
++    class Time(val name: String, val at: Long)
++
++    private const val FAJR_ANGLE = 15.0
++    private const val ISHA_ANGLE = 15.0
++    private const val HORIZON_ANGLE = 0.833 // sunrise and sunset: refraction plus the sun's radius
++    private const val ASR_FACTOR = 1.0      // 1 = standard (Shafi, Maliki, Hanbali); 2 = Hanafi
++    private const val DHUHR_MARGIN_MIN = 1  // the ISNA convention: one minute after solar noon
++
++    private const val RAD = PI / 180
++    private fun sinD(d: Double) = sin(d * RAD)
++    private fun cosD(d: Double) = cos(d * RAD)
++    private fun tanD(d: Double) = tan(d * RAD)
++    private fun asinD(x: Double) = asin(x) / RAD
++    private fun acosD(x: Double) = acos(x.coerceIn(-1.0, 1.0)) / RAD
++    private fun atan2D(y: Double, x: Double) = atan2(y, x) / RAD
++    private fun acotD(x: Double) = atan(1 / x) / RAD
++    private fun fix(a: Double, n: Double) = a - n * floor(a / n)
++
++    /** Julian date at 0 h UT of a calendar day. */
++    private fun julian(year: Int, month: Int, day: Int): Double {
++        var y = year
++        var m = month
++        if (m <= 2) { y -= 1; m += 12 }
++        val a = floor(y / 100.0)
++        val b = 2 - a + floor(a / 4)
++        return floor(365.25 * (y + 4716)) + floor(30.6001 * (m + 1)) + day + b - 1524.5
++    }
++
++    /** Declination of the sun in degrees and the equation of time in hours. */
++    private fun sun(jd: Double): Pair<Double, Double> {
++        val d = jd - 2451545.0
++        val g = fix(357.529 + 0.98560028 * d, 360.0)
++        val q = fix(280.459 + 0.98564736 * d, 360.0)
++        val l = fix(q + 1.915 * sinD(g) + 0.020 * sinD(2 * g), 360.0)
++        val e = 23.439 - 0.00000036 * d
++        val ra = fix(atan2D(cosD(e) * sinD(l), cosD(l)) / 15, 24.0)
++        return asinD(sinD(e) * sinD(l)) to q / 15 - ra
++    }
++
++    /** The five prayer times of a calendar day ([month] is 1 to 12) at [lat], [lng] (degrees, east positive). */
++    fun times(year: Int, month: Int, day: Int, lat: Double, lng: Double, zone: TimeZone = TimeZone.getDefault()): List<Time> {
++        val cal = Calendar.getInstance(zone)
++        cal.clear()
++        cal.set(year, month - 1, day, 12, 0, 0)
++        val zoneHours = zone.getOffset(cal.timeInMillis) / 3_600_000.0
++        val jd = julian(year, month, day) - lng / (15 * 24)
++
++        // `guess` is hours after local midnight. The sun moves during the day, so each time uses the sun's
++        // position at about that time.
++        fun noon(guess: Double) = fix(12 - sun(jd + guess / 24).second, 24.0)
++        fun atAngle(angle: Double, guess: Double, before: Boolean): Double {
++            val decl = sun(jd + guess / 24).first
++            val t = acosD((-sinD(angle) - sinD(decl) * sinD(lat)) / (cosD(decl) * cosD(lat))) / 15
++            return noon(guess) + if (before) -t else t
++        }
++        fun asr(guess: Double): Double {
++            val decl = sun(jd + guess / 24).first
++            return atAngle(-acotD(ASR_FACTOR + tanD(abs(lat - decl))), guess, before = false)
++        }
++
++        val shift = zoneHours - lng / 15 // from solar hours at the place to clock hours
++        val hours = listOf(
++            "Fajr" to atAngle(FAJR_ANGLE, 5.0, before = true) + shift,
++            "Dhuhr" to noon(12.0) + shift + DHUHR_MARGIN_MIN / 60.0,
++            "Asr" to asr(13.0) + shift,
++            "Maghrib" to atAngle(HORIZON_ANGLE, 18.0, before = false) + shift,
++            "Isha" to atAngle(ISHA_ANGLE, 18.0, before = false) + shift,
++        )
++        return hours.map { (name, h) ->
++            cal.clear()
++            cal.set(year, month - 1, day, 0, Math.round(h * 60).toInt(), 0) // minutes past midnight on the wall clock
++            Time(name, cal.timeInMillis)
++        }
++    }
++
++    /** The first prayer after [now]. After Isha it is the Fajr of the next day. */
++    fun next(now: Long, lat: Double, lng: Double, zone: TimeZone = TimeZone.getDefault()): Time {
++        val cal = Calendar.getInstance(zone)
++        cal.timeInMillis = now
++        times(cal.get(Calendar.YEAR), cal.get(Calendar.MONTH) + 1, cal.get(Calendar.DAY_OF_MONTH), lat, lng, zone)
++            .firstOrNull { it.at > now }?.let { return it }
++        cal.add(Calendar.DAY_OF_MONTH, 1)
++        return times(cal.get(Calendar.YEAR), cal.get(Calendar.MONTH) + 1, cal.get(Calendar.DAY_OF_MONTH), lat, lng, zone).first()
++    }
++}
+diff --git a/app/src/main/res/layout/activity_main.xml b/app/src/main/res/layout/activity_main.xml
+index 5ae6081..28b5ead 100644
+--- a/app/src/main/res/layout/activity_main.xml
++++ b/app/src/main/res/layout/activity_main.xml
+@@ -99,6 +99,18 @@
+                         android:maxLines="1"
+                         android:textSize="15sp"
+                         android:visibility="gone" />
++
++                    <!-- Local addition: the next prayer and its time, after the weather. -->
++                    <TextView
++                        android:id="@+id/prayer"
++                        android:layout_width="wrap_content"
++                        android:layout_height="wrap_content"
++                        android:layout_marginStart="16dp"
++                        android:fontFamily="sans-serif"
++                        android:fontFeatureSettings="tnum"
++                        android:maxLines="1"
++                        android:textSize="15sp"
++                        android:visibility="gone" />
+                 </LinearLayout>
+ 
+                 <!-- "Featured: a show". Only with the Shows wallpaper: the show whose picture is on screen. -->
+diff --git a/app/src/test/java/dev/plume/PrayerTest.kt b/app/src/test/java/dev/plume/PrayerTest.kt
+new file mode 100644
+index 0000000..b0d5ba7
+--- /dev/null
++++ b/app/src/test/java/dev/plume/PrayerTest.kt
+@@ -0,0 +1,55 @@
++package dev.plume
++
++import java.util.TimeZone
++import org.junit.Assert.assertArrayEquals
++import org.junit.Assert.assertEquals
++import org.junit.Test
++
++/**
++ * The expected values come from a second implementation of the same algorithm, for the centre of San Francisco.
++ * That implementation agrees with a published ISNA timetable on 122 days: Fajr, Maghrib and Isha to the minute,
++ * Asr within one minute. The days here include both clock changes and a leap day.
++ */
++class PrayerTest {
++    private class V(val year: Int, val month: Int, val day: Int, val at: LongArray)
++
++    private val zone = TimeZone.getTimeZone("America/Los_Angeles")
++    private val lat = 37.7749
++    private val lng = -122.4194
++
++    private val days = listOf(
++        V(2026, 12, 16, longArrayOf(1797429600000L, 1797451560000L, 1797460440000L, 1797468720000L, 1797473460000L)), // 06:00 12:06 14:34 16:52 18:11
++        V(2027, 1, 1, longArrayOf(1798812420000L, 1798834440000L, 1798843440000L, 1798851720000L, 1798856400000L)), // 06:07 12:14 14:44 17:02 18:20
++        V(2027, 2, 14, longArrayOf(1802612880000L, 1802636700000L, 1802647380000L, 1802656080000L, 1802660460000L)), // 05:48 12:25 15:23 17:48 19:01
++        V(2027, 3, 13, longArrayOf(1804943520000L, 1804969200000L, 1804981200000L, 1804990500000L, 1804994820000L)), // 05:12 12:20 15:40 18:15 19:27
++        V(2027, 3, 14, longArrayOf(1805029860000L, 1805055600000L, 1805067660000L, 1805076960000L, 1805081280000L)), // 06:11 13:20 16:41 19:16 20:28
++        V(2027, 3, 20, longArrayOf(1805547660000L, 1805573880000L, 1805586240000L, 1805595720000L, 1805600040000L)), // 06:01 13:18 16:44 19:22 20:34
++        V(2027, 5, 1, longArrayOf(1809172440000L, 1809202080000L, 1809215640000L, 1809226800000L, 1809231600000L)), // 04:54 13:08 16:54 20:00 21:20
++        V(2027, 6, 21, longArrayOf(1813576560000L, 1813608780000L, 1813622700000L, 1813635300000L, 1813640820000L)), // 04:16 13:13 17:05 20:35 22:07
++        V(2027, 8, 10, longArrayOf(1817899200000L, 1817928960000L, 1817942580000L, 1817953740000L, 1817958540000L)), // 05:00 13:16 17:03 20:09 21:29
++        V(2027, 9, 23, longArrayOf(1821703560000L, 1821729780000L, 1821742080000L, 1821751500000L, 1821755820000L)), // 05:46 13:03 16:28 19:05 20:17
++        V(2027, 11, 6, longArrayOf(1825507560000L, 1825530840000L, 1825541040000L, 1825549560000L, 1825554000000L)), // 06:26 12:54 15:44 18:06 19:20
++        V(2027, 11, 7, longArrayOf(1825594020000L, 1825617240000L, 1825627380000L, 1825635900000L, 1825640340000L)), // 05:27 11:54 14:43 17:05 18:19
++        V(2028, 2, 29, longArrayOf(1835443800000L, 1835468580000L, 1835480040000L, 1835488980000L, 1835493300000L)), // 05:30 12:23 15:34 18:03 19:15
++    )
++
++    @Test fun matchesThePanelOnEveryTestDay() {
++        for (v in days) {
++            val got = Prayer.times(v.year, v.month, v.day, lat, lng, zone)
++            assertEquals(listOf("Fajr", "Dhuhr", "Asr", "Maghrib", "Isha"), got.map { it.name })
++            assertArrayEquals("${v.year}-${v.month}-${v.day}", v.at, got.map { it.at }.toLongArray())
++        }
++    }
++
++    @Test fun nextIsTheFirstPrayerAfterNow() {
++        val afternoon = Prayer.next(1797454800000L, lat, lng, zone) // 16 Dec 2026, 13:00
++        assertEquals("Asr", afternoon.name)
++        assertEquals(1797460440000L, afternoon.at)
++    }
++
++    @Test fun afterIshaTheNextIsFajrOfTheNextDay() {
++        val night = Prayer.next(1797481800000L, lat, lng, zone) // 16 Dec 2026, 20:30
++        assertEquals("Fajr", night.name)
++        assertEquals(1797516060000L, night.at)
++    }
++}

@@ -1,0 +1,18 @@
+# One package name on each line. Edit this list before you run "tune.sh disable".
+# These are the preinstalled apps that this household never opens.
+# Each one started at power-on and stayed in memory.
+
+com.tubitv                        # Tubi
+tv.pluto.android                  # Pluto TV
+com.cw.fullepisodes.android       # The CW
+com.fox.foxone                    # Fox One
+com.haystack.android              # Haystack News
+com.cbs.ott                       # Paramount+
+net.mbc.shahidTV                  # Shahid
+com.google.android.videos         # Google TV movies
+
+# Not in this list on purpose:
+#   com.google.android.apps.tv.launcherx     the stock home screen. Disable it only
+#                                            after another launcher works.
+#   com.google.android.tungsten.setupwraith  removed the saved Wi-Fi network on this
+#                                            TV. See the warning in the README.
